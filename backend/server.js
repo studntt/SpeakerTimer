@@ -27,15 +27,20 @@ const wss = new WebSocketServer({ server, path: "/ws" });
 /**
  * Room state model:
  * - status: "idle" | "running" | "paused" | "finished"
- * - durationMs: configured duration (default 3:00, but can expand)
+ * - durationMs: configured duration (default 3:00)
  * - deadlineMs: epoch ms when timer will hit 0 (authoritative when running)
- * - remainingMs: remaining time snapshot when paused/idle
+ * - remainingMs: remaining time snapshot when paused/idle/finished
  *
  * Snapshot contract additions (computed server-side):
  * - serverNow: epoch ms (set right before send)
- * - yellowAtMs / redAtMs: FIXED absolute thresholds (Option #1):
+ * - yellowAtMs / redAtMs: FIXED absolute thresholds:
  *     yellowAtMs = 60_000 (1:00)
  *     redAtMs    = 30_000 (0:30)
+ *
+ * Dummy-proof duration rules (server-side enforcement):
+ * - Duration is always clamped to 0:05 .. 59:59
+ * - Duration is always second-aligned
+ * - Remaining time is always clamped to 0 .. 59:59
  */
 const rooms = new Map();
 
@@ -44,7 +49,14 @@ const now = () => Date.now();
 // ws readyState constants (don’t rely on instance.OPEN)
 const WS_OPEN = 1;
 
-// ===== FIXED THRESHOLDS (Option #1) =====
+// ===== ORIGINAL DEFAULT DURATION (3:00) =====
+const DEFAULT_DURATION_MS = 180_000;
+
+// ===== DUMMY-PROOF BOUNDS =====
+const MIN_DURATION_MS = 5_000; // 0:05
+const MAX_DURATION_MS = (59 * 60 + 59) * 1000; // 59:59
+
+// ===== FIXED THRESHOLDS =====
 const FIXED_YELLOW_AT_MS = 60_000;
 const FIXED_RED_AT_MS = 30_000;
 
@@ -58,17 +70,43 @@ function normalizeRole(v) {
   return r === "control" ? "control" : "display";
 }
 
+function clampNonNeg(n) {
+  return Number.isFinite(n) ? Math.max(0, n) : 0;
+}
+
+function clampRange(n, min, max) {
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, Math.min(max, n));
+}
+
+// Duration: min..max, second-aligned
+function normalizeDurationMs(ms, fallback = DEFAULT_DURATION_MS) {
+  const raw = Number(ms);
+  const base = Number.isFinite(raw) ? raw : fallback;
+  const clamped = clampRange(base, MIN_DURATION_MS, MAX_DURATION_MS);
+  return Math.floor(clamped / 1000) * 1000;
+}
+
+// Remaining: 0..max, second-aligned
+function normalizeRemainingMs(ms, fallback = 0) {
+  const raw = Number(ms);
+  const base = Number.isFinite(raw) ? raw : fallback;
+  const clamped = clampRange(base, 0, MAX_DURATION_MS);
+  return Math.floor(clamped / 1000) * 1000;
+}
+
 function ensureRoom(roomId) {
   if (!rooms.has(roomId)) {
+    const dur = normalizeDurationMs(DEFAULT_DURATION_MS);
     rooms.set(roomId, {
       state: {
         roomId,
         status: "idle",
-        durationMs: 180_000,
+        durationMs: dur,
         deadlineMs: null,
-        remainingMs: 180_000,
+        remainingMs: dur,
 
-        // legacy/back-compat fields (kept stable + meaningful)
+        // legacy/back-compat fields
         t0: null, // epoch ms start time when running, else null
         elapsedPausedMs: 0,
 
@@ -78,7 +116,6 @@ function ensureRoom(roomId) {
         updatedAt: now(),
       },
       clients: new Set(),
-      // cache last broadcast msg per tick to avoid rebuilding per-client
       _lastMsg: null,
       _lastMsgAt: 0,
     });
@@ -86,24 +123,25 @@ function ensureRoom(roomId) {
   return rooms.get(roomId);
 }
 
-function clampNonNeg(n) {
-  return Number.isFinite(n) ? Math.max(0, n) : 0;
-}
-
 function remainingFromAuthoritative(s, at = now()) {
   if (s.status === "running" && typeof s.deadlineMs === "number") {
-    return clampNonNeg(s.deadlineMs - at);
+    return normalizeRemainingMs(s.deadlineMs - at, 0);
   }
-  return clampNonNeg(s.remainingMs);
+  return normalizeRemainingMs(s.remainingMs, 0);
 }
 
 function syncLegacyFields(s, at = now()) {
   const rem = remainingFromAuthoritative(s, at);
-  s.elapsedPausedMs = clampNonNeg((Number(s.durationMs) || 0) - rem);
+  const dur = normalizeDurationMs(s.durationMs, DEFAULT_DURATION_MS);
+
+  s.durationMs = dur;
+  s.remainingMs = s.status === "running" ? rem : normalizeRemainingMs(s.remainingMs, dur);
+
+  s.elapsedPausedMs = clampNonNeg(dur - rem);
 
   if (s.status === "running" && typeof s.deadlineMs === "number") {
     // stable start time for this run
-    s.t0 = s.deadlineMs - (Number(s.durationMs) || 0);
+    s.t0 = s.deadlineMs - dur;
   } else {
     s.t0 = null;
   }
@@ -141,7 +179,6 @@ function makeSnapshotPayload(s, serverNowMs) {
 function buildSnapshotMessage(room) {
   const serverNowMs = now();
 
-  // Always keep state consistent before snapshot
   finalizeIfElapsed(room.state.roomId, serverNowMs);
   syncLegacyFields(room.state, serverNowMs);
 
@@ -166,7 +203,6 @@ function broadcast(roomId) {
   if (!room) return;
 
   const msg = buildSnapshotMessage(room);
-
   room.clients.forEach((ws) => {
     if (ws.readyState === WS_OPEN) {
       try {
@@ -178,10 +214,6 @@ function broadcast(roomId) {
 
 /**
  * High-frequency "authoritative heartbeat" snapshots
- * This is what removes the perceived lag between control and display.
- *
- * - We broadcast frequently ONLY when there are clients and the room is active-ish.
- * - Also covers cases where control page does local UI updates; the display stays tightly synced.
  */
 const SNAPSHOT_TICK_MS = 100;
 
@@ -194,16 +226,11 @@ setInterval(() => {
     const s = room.state;
     const active =
       s.status === "running" || s.status === "paused" || s.status === "finished";
-
     if (!active) continue;
 
-    // finalize if needed (only matters when running)
     const changed = finalizeIfElapsed(roomId, t);
 
-    // Build once per tick per room (cache by time bucket)
-    // Note: we still include a fresh serverNow each tick.
     const msg = (() => {
-      // Avoid rebuilding within same tick timestamp
       if (room._lastMsg && room._lastMsgAt === t) return room._lastMsg;
       const m = JSON.stringify({
         type: "snapshot",
@@ -228,8 +255,6 @@ setInterval(() => {
       }
     });
 
-    // If we just transitioned to finished, keep broadcasting (clients will stop showing overtime anyway)
-    // (no special handling needed; active includes finished)
     void changed;
   }
 }, SNAPSHOT_TICK_MS);
@@ -275,7 +300,7 @@ wss.on("connection", (ws, req) => {
 
     const { type, payload } = msg || {};
 
-    // Allow dynamic room switching / leaving (fix for stale subscriptions)
+    // Allow dynamic room switching / leaving
     if (type === "join") {
       const nextRoomId = normalizeRoomId(payload?.roomId);
       const nextRole = normalizeRole(payload?.role ?? ws._role);
@@ -326,12 +351,14 @@ wss.on("connection", (ws, req) => {
 
     switch (type) {
       case "start": {
-        const durationMs = Math.max(1000, Number(payload?.durationMs ?? s.durationMs));
+        const durationMs = normalizeDurationMs(payload?.durationMs ?? s.durationMs, s.durationMs);
+
         s.status = "running";
         s.durationMs = durationMs;
         s.remainingMs = durationMs;
         s.deadlineMs = n + durationMs;
         s.updatedAt = n;
+
         syncLegacyFields(s, n);
         break;
       }
@@ -339,50 +366,62 @@ wss.on("connection", (ws, req) => {
       case "pause": {
         if (s.status !== "running") break;
         const rem = remainingFromAuthoritative(s, n);
+
         s.status = "paused";
         s.remainingMs = rem;
         s.deadlineMs = null;
         s.updatedAt = n;
+
         syncLegacyFields(s, n);
         break;
       }
 
       case "resume": {
         if (s.status !== "paused") break;
-        const rem = clampNonNeg(s.remainingMs);
+
+        const rem = normalizeRemainingMs(s.remainingMs, 0);
+
+        // If already at 0, resume should just stay finished-ish; we’ll finalize below.
         s.status = "running";
         s.deadlineMs = n + rem;
         s.updatedAt = n;
+
         syncLegacyFields(s, n);
         break;
       }
 
       case "reset": {
+        // Resets to the room's current durationMs
+        const dur = normalizeDurationMs(s.durationMs, DEFAULT_DURATION_MS);
+
         s.status = "idle";
-        s.remainingMs = Math.max(0, Number(s.durationMs) || 0);
+        s.durationMs = dur;
+        s.remainingMs = dur;
         s.deadlineMs = null;
         s.updatedAt = n;
+
         syncLegacyFields(s, n);
         break;
       }
 
       case "setDuration": {
-        // preserve elapsed time when changing duration while running
-        const newDur = Math.max(1000, Number(payload?.durationMs ?? s.durationMs));
-
-        const oldDur = Math.max(1000, Number(s.durationMs) || 180_000);
-        const currentRem = remainingFromAuthoritative(s, n);
-        const elapsed = clampNonNeg(oldDur - currentRem);
-
-        s.durationMs = newDur;
+        // idle/paused/finished adopt the new duration as remaining.
+        // running preserves elapsed, and clamps to bounds.
+        const newDur = normalizeDurationMs(payload?.durationMs ?? s.durationMs, s.durationMs);
+        const oldDur = normalizeDurationMs(s.durationMs, DEFAULT_DURATION_MS);
 
         if (s.status === "running") {
-          const newRem = clampNonNeg(newDur - elapsed);
+          const currentRem = remainingFromAuthoritative(s, n);
+          const elapsed = clampNonNeg(oldDur - currentRem);
+
+          s.durationMs = newDur;
+
+          const newRem = normalizeRemainingMs(newDur - elapsed, 0);
           s.remainingMs = newRem;
           s.deadlineMs = n + newRem;
         } else {
-          const clampedRem = Math.min(currentRem, newDur);
-          s.remainingMs = clampNonNeg(clampedRem);
+          s.durationMs = newDur;
+          s.remainingMs = newDur;
           s.deadlineMs = null;
         }
 
@@ -393,32 +432,43 @@ wss.on("connection", (ws, req) => {
 
       case "adjustTime": {
         const delta = Number(payload?.deltaMs ?? 0);
+        if (!Number.isFinite(delta) || delta === 0) break;
 
         if (s.status === "running" && typeof s.deadlineMs === "number") {
-          const minDeadline = n + 1000;
-          s.deadlineMs = Math.max(minDeadline, s.deadlineMs + delta);
+          // Apply delta to remaining, then rebuild deadline from "now" to avoid drift weirdness.
+          const curRem = remainingFromAuthoritative(s, n);
+          const nextRem = normalizeRemainingMs(curRem + delta, curRem);
 
-          const newRemaining = remainingFromAuthoritative(s, n);
-          s.remainingMs = newRemaining;
+          s.remainingMs = nextRem;
+          s.deadlineMs = n + nextRem;
 
-          if (newRemaining > s.durationMs) s.durationMs = newRemaining;
+          // If they extend past duration, you can optionally expand duration,
+          // but still clamp to MAX so it can’t become insane.
+          if (nextRem > s.durationMs) s.durationMs = normalizeDurationMs(nextRem, s.durationMs);
 
           s.updatedAt = n;
           syncLegacyFields(s, n);
         } else {
-          let newRem = clampNonNeg(s.remainingMs + delta);
-          if (newRem > s.durationMs) s.durationMs = newRem;
-          s.remainingMs = newRem;
-          s.updatedAt = n;
+          const curRem = normalizeRemainingMs(s.remainingMs, 0);
+          const nextRem = normalizeRemainingMs(curRem + delta, curRem);
+
+          s.remainingMs = nextRem;
+
+          // If remaining exceeds duration, bump duration up (clamped).
+          if (nextRem > s.durationMs) s.durationMs = normalizeDurationMs(nextRem, s.durationMs);
+
+          // Keep duration within bounds even when decreasing remaining.
+          s.durationMs = normalizeDurationMs(s.durationMs, DEFAULT_DURATION_MS);
+
           s.deadlineMs = null;
+          s.updatedAt = n;
           syncLegacyFields(s, n);
         }
         break;
       }
 
       case "setThresholds": {
-        // Option #1: thresholds are FIXED server-side (1:00 / 0:30).
-        // Keep message type for backwards-compat; store payload but don't change behavior.
+        // thresholds are fixed server-side; keep for backwards compat
         if (payload && typeof payload === "object") {
           const yf = Number(payload?.yellowFrac);
           const rf = Number(payload?.redFrac);
@@ -443,7 +493,6 @@ wss.on("connection", (ws, req) => {
       }
 
       case "requestSnapshot": {
-        // send the requester an immediate snapshot (useful if a client wants it)
         sendSnapshot(ws, roomId);
         return;
       }
@@ -452,8 +501,8 @@ wss.on("connection", (ws, req) => {
         return;
     }
 
-    // Edge safety: finalize + broadcast now (immediate, not waiting for tick)
-    finalizeIfElapsed(roomId);
+    // If something drove remaining to 0 while running, finalize.
+    finalizeIfElapsed(roomId, now());
     broadcast(roomId);
   });
 
@@ -463,7 +512,6 @@ wss.on("connection", (ws, req) => {
 });
 
 // ---- Cleanup inactive rooms ----
-// Rooms are kept for 4 hours after last update if no clients are connected.
 const ROOM_TTL_MS = 4 * 60 * 60_000; // 4 hours
 const SWEEP_INTERVAL_MS = 5 * 60_000;
 
