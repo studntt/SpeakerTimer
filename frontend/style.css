@@ -1,4 +1,4 @@
-/* style.css */
+/* style.css */ 
 
 /* ===== Premium timer typography (Inter) ===== */
 @import url("https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&display=swap");
@@ -208,8 +208,21 @@ h1 {
   margin-bottom: .6rem;
 }
 
+/* ===== NEW: Field/Label system (your HTML uses .field + .label spans) ===== */
+.field{
+  display:flex;
+  flex-direction:column;
+  gap:.35rem;
+}
+.label{
+  font-size:.95rem;
+  color:#cfcfcf;
+  line-height:1.1;
+}
+
 /* Inputs */
 label{ font-size:.95rem; color:#cfcfcf; }
+
 input {
   background: #111214;
   border: 1px solid #292b2f;
@@ -228,6 +241,41 @@ input:focus{
 .input-error{
   border-color: var(--red) !important;
   box-shadow: 0 0 0 3px rgba(239,68,68,.2);
+}
+
+/* ===== NEW: Select should match input styling (fixes white dropdown) ===== */
+select{
+  background: #111214;
+  border: 1px solid #292b2f;
+  border-radius: 10px;
+  color: #f5f5f5;
+  padding: 0.7rem 0.9rem;
+  font-size: 1rem;
+  min-width: 120px;
+  outline: none;
+  transition: border .15s ease, box-shadow .15s ease;
+  font-family: var(--font-sans);
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
+}
+select:focus{
+  border-color:#3b3f46;
+  box-shadow: 0 0 0 3px rgba(59,130,246,.15);
+}
+select option{
+  background:#111214;
+  color:#f5f5f5;
+}
+
+/* Make number input feel cleaner (optional) */
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button{
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"]{
+  -moz-appearance: textfield;
 }
 
 /* Buttons / Links */
@@ -476,6 +524,7 @@ a.button{ display:inline-flex; align-items:center; }
   .control-wrap{ padding:1.25rem 1rem 2rem; }
   .row{ gap:.45rem; }
   input{ min-width: 110px; }
+  select{ min-width: 110px; }
   .icon-button{ width:36px; height:36px; border-radius:10px; }
   .help-line{ font-size:.9rem; }
 }
