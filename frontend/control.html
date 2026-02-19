@@ -6,25 +6,30 @@
   <title>Speaker Timer — Control</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
+
 <body class="control-body">
   <main class="control-wrap">
     <header class="topbar">
       <h1>Speaker Timer</h1>
-      <button id="panelToggle"
-              class="icon-button"
-              aria-label="Toggle room and link panel"
-              aria-controls="roomPanel"
-              aria-expanded="false"
-              type="button">
+      <button
+        id="panelToggle"
+        class="icon-button"
+        aria-label="Toggle room and link panel"
+        aria-controls="roomPanel"
+        aria-expanded="false"
+        type="button"
+      >
         <span aria-hidden="true">⚙️</span>
       </button>
     </header>
 
-    <!-- Collapsible Room / Link panel (directly under topbar) -->
-    <section id="roomPanel"
-             class="card room-card dropdown-panel is-closed"
-             aria-labelledby="roomHeading"
-             aria-hidden="true">
+    <!-- Collapsible Room / Link panel -->
+    <section
+      id="roomPanel"
+      class="card room-card dropdown-panel is-closed"
+      aria-labelledby="roomHeading"
+      aria-hidden="true"
+    >
       <h2 id="roomHeading" class="visually-hidden">Room &amp; Link</h2>
 
       <div class="row">
@@ -37,11 +42,78 @@
         <a id="openDisplay" class="button" href="#" target="_blank" rel="noopener">Open Display</a>
         <button id="copyLink" class="button" type="button">Copy Link</button>
 
-        <!-- Status pill (control.js updates text/color) -->
         <div id="status" class="status-pill">IDLE</div>
       </div>
 
-      <!-- Small hint line under the row -->
+      <!-- ===== Dummy-proof Duration (manual MM:SS input) ===== -->
+      <div class="row duration-row" style="margin-top:10px; align-items:flex-end;">
+        <label class="field" style="min-width: 200px;">
+          <span class="label">Duration (MM:SS)</span>
+          <input
+            id="timeInput"
+            class="input"
+            type="text"
+            inputmode="numeric"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="03:00"
+            aria-label="Duration in minutes and seconds"
+            style="height:42px;"
+          />
+        </label>
+
+        <button id="applyDuration" class="button btn-light-green" type="button" style="height:42px;">
+          Apply
+        </button>
+
+        <p id="timeHint" class="hint" style="margin: 0 0 6px;">
+          Duration. Apply before Start.
+        </p>
+
+        <!-- Back-compat: keep old controls in DOM (hidden) so current control.js doesn't break yet -->
+        <input
+          id="minutesInput"
+          class="input"
+          type="number"
+          inputmode="numeric"
+          min="0"
+          max="59"
+          step="1"
+          placeholder="3"
+          autocomplete="off"
+          aria-hidden="true"
+          tabindex="-1"
+          style="position:absolute;left:-9999px;top:auto;width:1px;height:1px;opacity:0;"
+        />
+        <select
+          id="secondsSelect"
+          class="input"
+          aria-hidden="true"
+          tabindex="-1"
+          style="position:absolute;left:-9999px;top:auto;width:1px;height:1px;opacity:0;"
+        >
+          <option value="00">00</option><option value="01">01</option><option value="02">02</option><option value="03">03</option>
+          <option value="04">04</option><option value="05">05</option><option value="06">06</option><option value="07">07</option>
+          <option value="08">08</option><option value="09">09</option><option value="10">10</option><option value="11">11</option>
+          <option value="12">12</option><option value="13">13</option><option value="14">14</option><option value="15">15</option>
+          <option value="16">16</option><option value="17">17</option><option value="18">18</option><option value="19">19</option>
+          <option value="20">20</option><option value="21">21</option><option value="22">22</option><option value="23">23</option>
+          <option value="24">24</option><option value="25">25</option><option value="26">26</option><option value="27">27</option>
+          <option value="28">28</option><option value="29">29</option><option value="30">30</option><option value="31">31</option>
+          <option value="32">32</option><option value="33">33</option><option value="34">34</option><option value="35">35</option>
+          <option value="36">36</option><option value="37">37</option><option value="38">38</option><option value="39">39</option>
+          <option value="40">40</option><option value="41">41</option><option value="42">42</option><option value="43">43</option>
+          <option value="44">44</option><option value="45">45</option><option value="46">46</option><option value="47">47</option>
+          <option value="48">48</option><option value="49">49</option><option value="50">50</option><option value="51">51</option>
+          <option value="52">52</option><option value="53">53</option><option value="54">54</option><option value="55">55</option>
+          <option value="56">56</option><option value="57">57</option><option value="58">58</option><option value="59">59</option>
+        </select>
+      </div>
+
+      <p id="durationError" class="hint" style="margin-top:8px; display:none;">
+        Invalid duration.
+      </p>
+
       <p class="hint">Anyone with the link can open the display.</p>
     </section>
 
@@ -56,14 +128,14 @@
       <h2 id="controlsHeading" class="visually-hidden">Controls</h2>
 
       <div class="controls">
-        <button id="start"  type="button">Start</button>
-        <button id="pause"  type="button">Pause</button>
-        <button id="reset"  type="button">Reset</button>
+        <button id="start" type="button">Start</button>
+        <button id="pause" type="button">Pause</button>
+        <button id="reset" type="button">Reset</button>
         <button id="minus30" type="button">−30s</button>
-        <button id="plus30"  type="button">+30s</button>
+        <button id="plus30" type="button">+30s</button>
       </div>
 
-      <!-- Hidden helper copy (kept to avoid breaking control.js event bindings) -->
+      <!-- kept hidden (back-compat placeholders) -->
       <p class="tip-line" hidden>When in doubt, press reset.</p>
       <p class="help-line" hidden>
         Need help? Press <kbd>H</kbd> or
@@ -71,91 +143,6 @@
       </p>
     </section>
   </main>
-
-  <!-- ===== HELP MODAL (hidden by default) ===== -->
-  <div id="helpBackdrop" class="modal-backdrop" hidden></div>
-
-  <div id="helpModal"
-       class="modal"
-       role="dialog"
-       aria-modal="true"
-       aria-labelledby="helpTitle"
-       hidden>
-    <div class="modal-chrome" tabindex="-1">
-      <header class="modal-header">
-        <h2 id="helpTitle" class="modal-title">Quick User Manual</h2>
-        <button id="helpClose" class="icon-button" aria-label="Close help">✕</button>
-      </header>
-
-      <div class="modal-body">
-        <h3>Purpose</h3>
-        <p><strong>Speaker Timer</strong> is a real-time, synced countdown system for presentations, debates, and events.</p>
-        <ul>
-          <li><strong>Control Page</strong>: manage and adjust the timer.</li>
-          <li><strong>Display Page</strong>: clean synced countdown for audiences or projectors.</li>
-        </ul>
-
-        <h3>Best Practice</h3>
-        <p><strong>Always press Reset first</strong>, then set time, then <strong>Start</strong>. Ensures flashes and alarm trigger correctly.</p>
-
-        <h3>Controls</h3>
-        <table class="doc-table">
-          <thead><tr><th>Button</th><th>Function</th></tr></thead>
-          <tbody>
-            <tr><td>Start / Resume</td><td>Starts or resumes from current time.</td></tr>
-            <tr><td>Pause</td><td>Temporarily halts the countdown.</td></tr>
-            <tr><td>Reset</td><td>Restores to default <strong>3:00</strong>.</td></tr>
-            <tr><td>−30s / +30s</td><td>Adjust remaining time before or during countdown.</td></tr>
-          </tbody>
-        </table>
-        <p class="doc-tip">Tip: Adjust before pressing Start for the cleanest run.</p>
-
-        <h3>Color Phases</h3>
-        <table class="doc-table">
-          <thead><tr><th>Color</th><th>Meaning</th></tr></thead>
-          <tbody>
-            <tr><td>Green</td><td>Safe zone.</td></tr>
-            <tr><td>Yellow</td><td>1 minute left = warning.</td></tr>
-            <tr><td>Red</td><td>30 seconds left or overtime = final phase.</td></tr>
-          </tbody>
-        </table>
-
-        <h3>Audio &amp; Flash Alerts</h3>
-        <ul>
-          <li><strong>Flashes</strong>: screen flashes yellow/red as time runs down.</li>
-          <li><strong>Alarm</strong>: plays once when time expires.</li>
-        </ul>
-        <p class="doc-tip">Tip: on the Display page, click/tap once or press <kbd>F</kbd> to arm audio (browser requirement).</p>
-
-        <h3>Rooms &amp; Multi-Device Setup</h3>
-        <ul>
-          <li>Opening Control creates a new room with a unique 4-char code.</li>
-          <li>Display joins with the same code: <code>/display?room=ABCD</code>.</li>
-          <li>Use <strong>Copy Link</strong> to share the display instantly.</li>
-          <li>To start fresh, open a new Control page (new room auto-generated).</li>
-          <li>If Control glitches: refresh; if still off, open base URL without <code>?room=...</code>.</li>
-        </ul>
-
-        <h3>Settings Dropdown (⚙️)</h3>
-        <ul>
-          <li>Open/close via gear in the top-right.</li>
-          <li>View or re-enter Room Code, copy Display Link, confirm connection.</li>
-          <li>Panel open/closed preference is remembered.</li>
-        </ul>
-
-        <h3>Troubleshooting</h3>
-        <ul>
-          <li>Run Control on your main device; open Display on a second screen.</li>
-          <li>If visuals/audio bug out: <strong>Reset</strong> → refresh → open a new session.</li>
-          <li>Fullscreen display: click anywhere or press <kbd>F</kbd>.</li>
-        </ul>
-      </div>
-
-      <footer class="modal-footer">
-        <button id="helpClose2" class="button" type="button">Close</button>
-      </footer>
-    </div>
-  </div>
 
   <script type="module" src="/control.js"></script>
   <noscript><div style="padding:1rem;text-align:center;">JavaScript is required.</div></noscript>

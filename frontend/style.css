@@ -208,8 +208,22 @@ h1 {
   margin-bottom: .6rem;
 }
 
+/* ===== Field/Label system (your HTML uses .field + .label spans) ===== */
+.field{
+  display:flex;
+  flex-direction:column;
+  gap:.35rem;
+  position: relative; /* (kept) enables select caret background if you use selects anywhere */
+}
+.label{
+  font-size:.95rem;
+  color:#cfcfcf;
+  line-height:1.1;
+}
+
 /* Inputs */
 label{ font-size:.95rem; color:#cfcfcf; }
+
 input {
   background: #111214;
   border: 1px solid #292b2f;
@@ -228,6 +242,65 @@ input:focus{
 .input-error{
   border-color: var(--red) !important;
   box-shadow: 0 0 0 3px rgba(239,68,68,.2);
+}
+
+/* ===== MM:SS input polish ===== */
+#timeInput{
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
+}
+
+/* ===== Select styling (still fine to keep, even if hidden) ===== */
+select{
+  background: #111214;
+  border: 1px solid #292b2f;
+  border-radius: 10px;
+  color: #f5f5f5;
+  padding: 0.7rem 2.4rem 0.7rem 0.9rem; /* room for caret */
+  font-size: 1rem;
+  min-width: 120px;
+  outline: none;
+  transition: border .15s ease, box-shadow .15s ease;
+  font-family: var(--font-sans);
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
+  cursor: pointer;
+  line-height: 1.2;
+}
+select:focus{
+  border-color:#3b3f46;
+  box-shadow: 0 0 0 3px rgba(59,130,246,.15);
+}
+select option{
+  background:#111214;
+  color:#f5f5f5;
+}
+
+/* Custom caret for selects */
+.field select{
+  background-image:
+    linear-gradient(45deg, transparent 50%, #9ca3af 50%),
+    linear-gradient(135deg, #9ca3af 50%, transparent 50%);
+  background-position:
+    calc(100% - 16px) calc(50% - 3px),
+    calc(100% - 11px) calc(50% - 3px);
+  background-size: 6px 6px, 6px 6px;
+  background-repeat: no-repeat;
+}
+.field select:disabled{
+  opacity:.55;
+  cursor:not-allowed;
+}
+
+/* Make number input feel cleaner (optional) */
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button{
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"]{
+  -moz-appearance: textfield;
 }
 
 /* Buttons / Links */
@@ -309,7 +382,9 @@ button.primary:hover{ background:#29d66c; border-color:#29d66c; }
   flex-wrap:wrap;
   margin-bottom:.2rem;
 }
-.controls .button{
+
+/* IMPORTANT: your controls are <button>, not <a class="button"> */
+.controls button{
   min-width:84px;
   font-weight:700;
 }
@@ -476,6 +551,7 @@ a.button{ display:inline-flex; align-items:center; }
   .control-wrap{ padding:1.25rem 1rem 2rem; }
   .row{ gap:.45rem; }
   input{ min-width: 110px; }
+  select{ min-width: 110px; }
   .icon-button{ width:36px; height:36px; border-radius:10px; }
   .help-line{ font-size:.9rem; }
 }
