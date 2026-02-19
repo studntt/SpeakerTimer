@@ -1,6 +1,9 @@
 // control.js (authority-driven; adjustable default 3:00; reset restores SESSION default; free pre-start adjust)
-// UPDATED: dummy-proof duration UI (minutes + seconds + Apply), keeps hidden #timeInput for back-compat,
-// and makes +/- when IDLE redefine session default + server duration.
+// UPDATED: dummy-proof duration UI (single MM:SS input + Apply)
+// - Users type MM:SS directly (auto-sanitized + validated).
+// - Duration only editable when IDLE.
+// - +/- when IDLE redefine session default + server duration.
+// - Keeps hidden minutesInput/secondsSelect in DOM (from control.html) for back-compat, but this file no longer depends on them.
 
 const qs = new URLSearchParams(location.search);
 
@@ -8,8 +11,6 @@ const qs = new URLSearchParams(location.search);
 const DEFAULT_DURATION_MS = 180_000;
 
 // ===== SESSION DEFAULT (per room, in-memory) =====
-// Whatever the user last successfully set becomes the "default for this session" (for that room).
-// Original default remains 3:00 (DEFAULT_DURATION_MS).
 const sessionDefaults = new Map(); // roomId -> ms
 
 function getSessionDefault(roomId) {
@@ -47,35 +48,27 @@ const pauseBtn = document.getElementById("pause");
 const resetBtn = document.getElementById("reset");
 const copyBtn = document.getElementById("copyLink");
 
-// Back-compat hidden input (kept in control.html, but hidden)
+// Duration input (VISIBLE in your updated control.html)
 const timeInput = document.getElementById("timeInput");
-// Hint line in panel
-const timeHint = document.getElementById("timeHint");
-
-// NEW dummy-proof duration controls
-const minutesInput = document.getElementById("minutesInput");
-const secondsSelect = document.getElementById("secondsSelect");
 const applyDurationBtn = document.getElementById("applyDuration");
 const durationError = document.getElementById("durationError");
+const timeHint = document.getElementById("timeHint");
 
-const presets = {
-  preset30: 30_000,
-  preset60: 60_000,
-  preset120: 120_000,
-  preset180: 180_000,
-  preset600: 600_000,
-};
+// Hidden back-compat placeholders (present but not required)
+const minutesInput = document.getElementById("minutesInput");
+const secondsSelect = document.getElementById("secondsSelect");
 
+// WebSocket
 let ws;
 
-// Track the *currently intended* room + socket identity (prevents reconnect to old room)
+// Track the *currently intended* room + socket identity
 let currentRoom = "DEMO";
-let wsToken = 0; // increments each time we create a brand-new socket
+let wsToken = 0;
 
-// Reconnect guard (prevents stacking reconnect timers)
+// Reconnect guard
 let reconnectTimer = null;
 
-// Track rooms we've already "default-pushed" to avoid clobbering existing running rooms
+// Track rooms we've already "default-pushed"
 const initializedRooms = new Set();
 
 let state = {
@@ -93,10 +86,9 @@ let syncedBaseRemainingMs = state.remainingMs;
 let syncedReceivedAt = performance.now();
 let lastInputEcho = "";
 let pushedOnce = false;
-let lastPhase = null; // track control preview phase
+let lastPhase = null;
 
 // Prevent "server snapshot echo" from immediately undoing a user change.
-// When user applies a duration, we mark it pending until the server reflects it.
 let pendingDurationMs = null;
 
 // ---------- Utils ----------
@@ -109,16 +101,59 @@ function fmt(ms) {
   const totalSeconds = Math.floor(ms / 1000);
   const m = Math.floor(totalSeconds / 60);
   const r = totalSeconds % 60;
-  const mm = m >= 10 ? String(m).padStart(2, "0") : String(m);
+  const mm = String(m).padStart(2, "0");
   const rr = String(r).padStart(2, "0");
   return `${mm}:${rr}`;
 }
 
-function parseMmSsToMs(raw) {
-  const s = (raw || "").trim();
-  if (!s) return null;
+/**
+ * Parse duration text into ms.
+ * Accepts:
+ * - "m:ss", "mm:ss"
+ * - "mmss" (digits only) => "mm:ss"
+ * - "m" (digits only) => minutes with :00 (e.g., "3" => "03:00")
+ * Returns null if invalid/out of range.
+ */
+function parseDurationToMs(raw) {
+  const s0 = (raw || "").trim();
+  if (!s0) return null;
 
-  // Allow "m:ss" or "mm:ss"
+  // keep only digits and colon
+  const s = s0.replace(/[^\d:]/g, "");
+
+  // digits only cases
+  if (/^\d+$/.test(s)) {
+    if (s.length <= 2) {
+      const mins = Number(s);
+      if (!Number.isFinite(mins)) return null;
+      const total = mins * 60;
+      if (total < 5) return null;
+      if (total > 59 * 60 + 59) return null;
+      return total * 1000;
+    }
+    if (s.length === 3) {
+      // "mss" => m:ss (last 2 are seconds)
+      const mins = Number(s.slice(0, 1));
+      const secs = Number(s.slice(1));
+      if (!Number.isFinite(mins) || !Number.isFinite(secs)) return null;
+      if (secs > 59) return null;
+      const total = mins * 60 + secs;
+      if (total < 5) return null;
+      if (total > 59 * 60 + 59) return null;
+      return total * 1000;
+    }
+    // take last 2 as seconds, rest as minutes (cap minutes later)
+    const mins = Number(s.slice(0, -2));
+    const secs = Number(s.slice(-2));
+    if (!Number.isFinite(mins) || !Number.isFinite(secs)) return null;
+    if (secs > 59) return null;
+    const total = mins * 60 + secs;
+    if (total < 5) return null;
+    if (total > 59 * 60 + 59) return null;
+    return total * 1000;
+  }
+
+  // colon format
   const m = s.match(/^(\d{1,2})\s*:\s*([0-5]\d)$/);
   if (!m) return null;
 
@@ -133,35 +168,67 @@ function parseMmSsToMs(raw) {
   return total * 1000;
 }
 
-// NEW: format -> {mins, secs2}
+/**
+ * Sanitize + gently auto-format the input while typing.
+ * - Allows only digits + a single colon
+ * - Auto-inserts colon after 2 digits if user types 3-4 digits
+ * - Caps minutes to 59 and seconds to 59 visually (but final validation still enforced)
+ */
+function normalizeDurationText(raw) {
+  let s = String(raw || "").replace(/[^\d:]/g, "");
+
+  // keep only first colon
+  const firstColon = s.indexOf(":");
+  if (firstColon !== -1) {
+    s = s.slice(0, firstColon + 1) + s.slice(firstColon + 1).replace(/:/g, "");
+  }
+
+  // If no colon and >=3 digits, interpret as mmss-ish and insert colon before last 2
+  if (!s.includes(":")) {
+    const digits = s.replace(/\D/g, "");
+    if (digits.length >= 3) {
+      const mm = digits.slice(0, -2).slice(0, 2); // keep at most 2
+      const ss = digits.slice(-2);
+      s = `${mm}:${ss}`;
+    } else {
+      s = digits.slice(0, 2);
+    }
+  } else {
+    // has colon, clamp parts length
+    const [a, b = ""] = s.split(":");
+    const mm = a.replace(/\D/g, "").slice(0, 2);
+    const ss = b.replace(/\D/g, "").slice(0, 2);
+    s = ss.length ? `${mm}:${ss}` : `${mm}:`;
+  }
+
+  // Visual clamping (don’t force when user is mid-second typing like "03:")
+  const parts = s.split(":");
+  if (parts.length === 2) {
+    const mmRaw = parts[0];
+    const ssRaw = parts[1];
+
+    if (mmRaw.length) {
+      const mmNum = Math.max(0, Math.min(59, Number(mmRaw)));
+      if (Number.isFinite(mmNum)) parts[0] = String(mmNum).padStart(mmRaw.length === 2 ? 2 : 1, "0");
+    }
+
+    if (ssRaw.length === 2) {
+      const ssNum = Math.max(0, Math.min(59, Number(ssRaw)));
+      if (Number.isFinite(ssNum)) parts[1] = String(ssNum).padStart(2, "0");
+    }
+
+    s = parts.join(":");
+  }
+
+  return s;
+}
+
 function msToParts(ms) {
   const clamped = clampDurationMs(ms ?? DEFAULT_DURATION_MS) ?? DEFAULT_DURATION_MS;
   const totalSec = Math.floor(clamped / 1000);
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   return { mins, secs2: String(secs).padStart(2, "0") };
-}
-
-// NEW: read minutes/seconds UI -> ms (null if invalid)
-function partsToMs() {
-  if (!minutesInput || !secondsSelect) return null;
-
-  const rawMin = minutesInput.value;
-  const mins = Number(rawMin);
-
-  // allow empty while typing
-  if (rawMin === "" || rawMin == null) return null;
-
-  if (!Number.isFinite(mins)) return null;
-
-  const minClamped = Math.max(0, Math.min(59, Math.floor(mins)));
-  const secs = Number(secondsSelect.value);
-  if (!Number.isFinite(secs) || secs < 0 || secs > 59) return null;
-
-  const total = minClamped * 60 + secs;
-  if (total < 5) return null;
-
-  return clampDurationMs(total * 1000);
 }
 
 function displayUrlFor(room) {
@@ -179,7 +246,6 @@ function liveRemainingMs() {
   return Math.max(0, syncedBaseRemainingMs);
 }
 
-// mirror display.js phase logic
 function computePhase(remMs) {
   const yellowAt = typeof state.yellowAtMs === "number" ? state.yellowAtMs : 60_000;
   const redAt = typeof state.redAtMs === "number" ? state.redAtMs : 30_000;
@@ -202,20 +268,17 @@ function applyPhase(phase) {
 
 /**
  * Hotkey guard:
- * Don't trigger global hotkeys while the user is typing in an input/textarea/select
- * or any contenteditable element (prevents room code "H" conflict).
+ * Don't trigger global hotkeys while user is typing
  */
 function isTypingContext(e) {
   if (e?.metaKey || e?.ctrlKey || e?.altKey) return true;
 
   const el = document.activeElement;
   if (!el) return false;
-
   if (el.isContentEditable) return true;
 
   const tag = (el.tagName || "").toLowerCase();
-  if (tag === "input" || tag === "textarea" || tag === "select") return true;
-
+  if (tag === "input" || tag === "textarea" || tag === "select" || tag === "button") return true;
   if (el.closest && el.closest('[contenteditable="true"]')) return true;
 
   return false;
@@ -228,7 +291,7 @@ function clearReconnect() {
   }
 }
 
-// ---------- Dummy-proof duration UI helpers ----------
+// ---------- Duration UI helpers ----------
 function setDurationError(on, msg) {
   if (!durationError) return;
   durationError.style.display = on ? "block" : "none";
@@ -236,34 +299,29 @@ function setDurationError(on, msg) {
 }
 
 function setDurationControlsEnabled(enabled) {
-  if (minutesInput) minutesInput.disabled = !enabled;
-  if (secondsSelect) secondsSelect.disabled = !enabled;
+  if (timeInput) timeInput.disabled = !enabled;
   if (applyDurationBtn) applyDurationBtn.disabled = !enabled;
 }
 
 function echoDurationControlsIfNeeded() {
-  // Keep old #timeInput in sync (even though hidden) for back-compat + any legacy logic.
   const fallback = getSessionDefault(state.roomId || currentRoom);
   const ms = state.remainingMs ?? fallback;
 
-  const { mins, secs2 } = msToParts(ms);
+  // Don’t fight the user while they’re typing in the duration box
+  const editing = document.activeElement === timeInput;
 
-  // When user is actively editing, don’t fight them.
-  const active = document.activeElement;
-  const editingParts = active === minutesInput || active === secondsSelect;
-
-  if (!editingParts) {
-    if (minutesInput) minutesInput.value = String(mins);
-    if (secondsSelect) secondsSelect.value = secs2;
-  }
-
-  if (timeInput) {
+  if (timeInput && !editing) {
     const desired = fmt(ms);
     if (desired !== lastInputEcho) {
       timeInput.value = desired;
       lastInputEcho = desired;
     }
   }
+
+  // keep hidden placeholders synced (harmless)
+  const { mins, secs2 } = msToParts(ms);
+  if (minutesInput && !minutesInput.disabled) minutesInput.value = String(mins);
+  if (secondsSelect && !secondsSelect.disabled) secondsSelect.value = secs2;
 }
 
 function applyDurationMs(ms) {
@@ -288,20 +346,24 @@ function applyDurationMs(ms) {
   return true;
 }
 
-function applyDurationFromPartsUI() {
+function applyDurationFromTextUI() {
   if (state.status !== "idle") {
-    // Safety: ignore if locked
     echoDurationControlsIfNeeded();
     return;
   }
 
-  const ms = partsToMs();
+  const raw = timeInput?.value || "";
+  const ms = clampDurationMs(parseDurationToMs(raw));
 
   if (ms == null) {
-    setDurationError(true, "Enter a valid duration (0:05 to 59:59).");
+    setDurationError(true, "Enter a valid duration (MM:SS, 0:05 to 59:59).");
+    // snap back to current server/session value so user sees what’s “real”
     echoDurationControlsIfNeeded();
     return;
   }
+
+  // normalize display text to canonical MM:SS
+  if (timeInput) timeInput.value = fmt(ms);
 
   applyDurationMs(ms);
 }
@@ -321,15 +383,8 @@ function setButtonsByStatus(status) {
   if (startBtn) startBtn.textContent = status === "paused" ? "Resume" : "Start";
   if (pauseBtn) pauseBtn.disabled = status !== "running";
 
-  // Duration editable ONLY when idle
   const editable = status === "idle";
   setDurationControlsEnabled(editable);
-
-  // Keep hidden input also non-interactive
-  if (timeInput) {
-    timeInput.disabled = !editable;
-    timeInput.readOnly = !editable;
-  }
 
   if (timeHint) {
     timeHint.style.visibility = "visible";
@@ -359,18 +414,14 @@ function updateUI() {
 
   setStatusPill(state.status);
   setButtonsByStatus(state.status);
-
-  // Keep duration UI consistent with current remaining/default
   echoDurationControlsIfNeeded();
 }
 
 // ---------- SESSION DEFAULT HELPERS (for +/- buttons) ----------
-// When idle, +/- should redefine the session default (and server duration).
 function applyIdleDeltaAsSessionDefault(deltaMs) {
   const roomId = state.roomId || currentRoom;
 
   if (state.status !== "idle") {
-    // running/paused/finished keep behavior as "adjust current remaining"
     send("adjustTime", { deltaMs });
     return;
   }
@@ -421,8 +472,6 @@ function connect(room) {
   updateDisplayLink(room);
   resetLocalViewForRoom(room);
 
-  // If we already have an OPEN socket, do NOT create a second connection.
-  // Instead, switch rooms on the same socket (server supports type:"join").
   if (ws && ws.readyState === WebSocket.OPEN) {
     setStatusPill("connecting");
     try {
@@ -494,7 +543,7 @@ function connect(room) {
       state.deadlineMs = payload.deadlineMs;
       state.remainingMs = undefined;
 
-      pendingDurationMs = null; // once running, ignore pending
+      pendingDurationMs = null;
     } else {
       const rem = typeof payload.remainingMs === "number" ? payload.remainingMs : state.remainingMs;
       syncedBaseRemainingMs = Math.max(0, rem ?? 0);
@@ -548,7 +597,7 @@ function connect(room) {
       connect(intendedRoom);
     }, 2500);
   };
-};
+}
 
 function send(type, payload = {}) {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type, payload }));
@@ -574,7 +623,6 @@ function resetToDefault() {
   const roomId = state.roomId || currentRoom;
   const sessionDefault = getSessionDefault(roomId);
 
-  // Update local view immediately
   syncedBaseRemainingMs = sessionDefault;
   syncedReceivedAt = performance.now();
   state.remainingMs = sessionDefault;
@@ -589,87 +637,51 @@ function resetToDefault() {
 }
 
 // ---------- Bindings ----------
-// ✅ +/- when IDLE redefine session default + server duration
 document.getElementById("minus30")?.addEventListener("click", () => applyIdleDeltaAsSessionDefault(-30_000));
 document.getElementById("plus30")?.addEventListener("click", () => applyIdleDeltaAsSessionDefault(30_000));
 document.getElementById("minus10")?.addEventListener("click", () => applyIdleDeltaAsSessionDefault(-10_000));
 document.getElementById("plus10")?.addEventListener("click", () => applyIdleDeltaAsSessionDefault(10_000));
 
-Object.keys(presets).forEach((id) => {
-  const el = document.getElementById(id);
-  if (el) {
-    el.setAttribute("aria-hidden", "true");
-    el.tabIndex = -1;
-    el.style.display = "none";
-  }
-});
-
-// Duration bindings (dummy-proof UI)
-if (minutesInput) {
-  minutesInput.addEventListener("input", () => {
-    // normalize on the fly: digits only, clamp 0-59
-    const v = minutesInput.value;
-    if (v === "") {
-      setDurationError(false);
-      return;
-    }
-    const n = Math.max(0, Math.min(59, Math.floor(Number(v))));
-    if (Number.isFinite(n) && String(n) !== v) minutesInput.value = String(n);
-    setDurationError(false);
-  });
-
-  minutesInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      applyDurationFromPartsUI();
-      minutesInput.blur();
-    }
-  });
-
-  minutesInput.addEventListener("blur", () => {
-    // If empty, snap back to current
-    if (minutesInput.value === "") {
-      echoDurationControlsIfNeeded();
-      return;
-    }
-    applyDurationFromPartsUI();
-  });
-}
-
-if (secondsSelect) {
-  secondsSelect.addEventListener("change", () => {
-    setDurationError(false);
-  });
-  secondsSelect.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      applyDurationFromPartsUI();
-      secondsSelect.blur();
-    }
-  });
-  secondsSelect.addEventListener("blur", () => {
-    applyDurationFromPartsUI();
-  });
-}
-
-applyDurationBtn?.addEventListener("click", () => applyDurationFromPartsUI());
-
-// (Hidden) legacy input bindings kept harmless (in case old markup sneaks back)
+// Duration input behaviors (dummy-proof)
 if (timeInput) {
+  timeInput.addEventListener("input", () => {
+    if (state.status !== "idle") return;
+    const normalized = normalizeDurationText(timeInput.value);
+    if (normalized !== timeInput.value) timeInput.value = normalized;
+    setDurationError(false);
+  });
+
   timeInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      // Allow pasting mm:ss into hidden field (debug/backdoor). Still safe.
-      if (state.status === "idle") {
-        const ms = clampDurationMs(parseMmSsToMs(timeInput.value));
-        if (ms != null) applyDurationMs(ms);
-      }
+      applyDurationFromTextUI();
       timeInput.blur();
     }
   });
+
+  timeInput.addEventListener("blur", () => {
+    if (state.status !== "idle") return;
+
+    // If empty, snap back
+    if (!timeInput.value.trim()) {
+      echoDurationControlsIfNeeded();
+      return;
+    }
+
+    // On blur, either apply (if valid) or snap back + show error
+    const ms = clampDurationMs(parseDurationToMs(timeInput.value));
+    if (ms == null) {
+      setDurationError(true, "Enter a valid duration (MM:SS, 0:05 to 59:59).");
+      echoDurationControlsIfNeeded();
+      return;
+    }
+    timeInput.value = fmt(ms);
+    setDurationError(false);
+  });
 }
 
-// ✅ Start / resume / restart-from-zero flow
+applyDurationBtn?.addEventListener("click", () => applyDurationFromTextUI());
+
 startBtn?.addEventListener("click", () => {
   const rem = liveRemainingMs();
   const roomId = state.roomId || currentRoom;
@@ -779,7 +791,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && isPanelOpen()) closePanel();
 });
 
-// Optional: keep H (help) or other hotkeys safe around inputs if you add them later.
+// hotkey safe
 window.addEventListener("keydown", (e) => {
   if (isTypingContext(e)) return;
 });
@@ -814,11 +826,9 @@ function tick() {
     saved === "1" ? openPanel() : closePanel();
   }
 
-  // Ensure duration controls start sane even before first snapshot
-  const { mins, secs2 } = msToParts(getSessionDefault(room));
-  if (minutesInput) minutesInput.value = String(mins);
-  if (secondsSelect) secondsSelect.value = secs2;
+  // Ensure duration input starts sane even before first snapshot
   if (timeInput) timeInput.value = fmt(getSessionDefault(room));
+  lastInputEcho = timeInput?.value || "";
 
   setDurationError(false);
 
