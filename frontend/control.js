@@ -1,16 +1,17 @@
-// control.js (authority-driven; adjustable default 3:00; reset restores SESSION default; free pre-start adjust)
+// control.js (authority-driven; adjustable default 3:00; reset restores DEFAULT duration; free pre-start adjust)
 // UPDATED: dummy-proof duration UI (single MM:SS input + Apply)
 // - Users type MM:SS directly (auto-sanitized + validated).
 // - Duration only editable when IDLE.
-// - +/- when IDLE redefine session default + server duration.
-// - Keeps hidden minutesInput/secondsSelect in DOM (from control.html) for back-compat, but this file no longer depends on them.
+// - +/- buttons adjust CURRENT remaining time (even in IDLE) but NEVER change the default duration.
+// - Reset restores remaining back to DEFAULT (durationMs). Reset MUST NOT call setDuration.
+// - Start uses "startMs" (one-off start) so server doesn't treat it as default.
 
 const qs = new URLSearchParams(location.search);
 
 // ===== ORIGINAL DEFAULT DURATION (3:00) =====
 const DEFAULT_DURATION_MS = 180_000;
 
-// ===== SESSION DEFAULT (per room, in-memory) =====
+// ===== SESSION DEFAULT (per room, in-memory mirror of server default) =====
 const sessionDefaults = new Map(); // roomId -> ms
 
 function getSessionDefault(roomId) {
@@ -34,6 +35,14 @@ function clampDurationMs(ms) {
   const n = Number(ms);
   if (!Number.isFinite(n)) return null;
   const clamped = Math.max(MIN_DURATION_MS, Math.min(MAX_DURATION_MS, n));
+  return Math.floor(clamped / 1000) * 1000; // second-aligned
+}
+
+// Remaining can be 0..59:59 (buttons can take it to 0)
+function clampRemainingMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return null;
+  const clamped = Math.max(0, Math.min(MAX_DURATION_MS, n));
   return Math.floor(clamped / 1000) * 1000; // second-aligned
 }
 
@@ -74,9 +83,9 @@ const initializedRooms = new Set();
 let state = {
   roomId: "DEMO",
   status: "idle",
-  durationMs: DEFAULT_DURATION_MS,
+  durationMs: DEFAULT_DURATION_MS, // DEFAULT (only Apply changes this)
   deadlineMs: null,
-  remainingMs: DEFAULT_DURATION_MS,
+  remainingMs: DEFAULT_DURATION_MS, // CURRENT remaining (buttons can change this)
   serverNow: Date.now(),
   yellowAtMs: undefined,
   redAtMs: undefined,
@@ -108,20 +117,13 @@ function fmt(ms) {
 
 /**
  * Parse duration text into ms.
- * Accepts:
- * - "m:ss", "mm:ss"
- * - "mmss" (digits only) => "mm:ss"
- * - "m" (digits only) => minutes with :00 (e.g., "3" => "03:00")
- * Returns null if invalid/out of range.
  */
 function parseDurationToMs(raw) {
   const s0 = (raw || "").trim();
   if (!s0) return null;
 
-  // keep only digits and colon
   const s = s0.replace(/[^\d:]/g, "");
 
-  // digits only cases
   if (/^\d+$/.test(s)) {
     if (s.length <= 2) {
       const mins = Number(s);
@@ -132,7 +134,6 @@ function parseDurationToMs(raw) {
       return total * 1000;
     }
     if (s.length === 3) {
-      // "mss" => m:ss (last 2 are seconds)
       const mins = Number(s.slice(0, 1));
       const secs = Number(s.slice(1));
       if (!Number.isFinite(mins) || !Number.isFinite(secs)) return null;
@@ -142,7 +143,6 @@ function parseDurationToMs(raw) {
       if (total > 59 * 60 + 59) return null;
       return total * 1000;
     }
-    // take last 2 as seconds, rest as minutes (cap minutes later)
     const mins = Number(s.slice(0, -2));
     const secs = Number(s.slice(-2));
     if (!Number.isFinite(mins) || !Number.isFinite(secs)) return null;
@@ -153,7 +153,6 @@ function parseDurationToMs(raw) {
     return total * 1000;
   }
 
-  // colon format
   const m = s.match(/^(\d{1,2})\s*:\s*([0-5]\d)$/);
   if (!m) return null;
 
@@ -168,40 +167,29 @@ function parseDurationToMs(raw) {
   return total * 1000;
 }
 
-/**
- * Sanitize + gently auto-format the input while typing.
- * - Allows only digits + a single colon
- * - Auto-inserts colon after 2 digits if user types 3-4 digits
- * - Caps minutes to 59 and seconds to 59 visually (but final validation still enforced)
- */
 function normalizeDurationText(raw) {
   let s = String(raw || "").replace(/[^\d:]/g, "");
-
-  // keep only first colon
   const firstColon = s.indexOf(":");
   if (firstColon !== -1) {
     s = s.slice(0, firstColon + 1) + s.slice(firstColon + 1).replace(/:/g, "");
   }
 
-  // If no colon and >=3 digits, interpret as mmss-ish and insert colon before last 2
   if (!s.includes(":")) {
     const digits = s.replace(/\D/g, "");
     if (digits.length >= 3) {
-      const mm = digits.slice(0, -2).slice(0, 2); // keep at most 2
+      const mm = digits.slice(0, -2).slice(0, 2);
       const ss = digits.slice(-2);
       s = `${mm}:${ss}`;
     } else {
       s = digits.slice(0, 2);
     }
   } else {
-    // has colon, clamp parts length
     const [a, b = ""] = s.split(":");
     const mm = a.replace(/\D/g, "").slice(0, 2);
     const ss = b.replace(/\D/g, "").slice(0, 2);
     s = ss.length ? `${mm}:${ss}` : `${mm}:`;
   }
 
-  // Visual clamping (don’t force when user is mid-second typing like "03:")
   const parts = s.split(":");
   if (parts.length === 2) {
     const mmRaw = parts[0];
@@ -209,7 +197,8 @@ function normalizeDurationText(raw) {
 
     if (mmRaw.length) {
       const mmNum = Math.max(0, Math.min(59, Number(mmRaw)));
-      if (Number.isFinite(mmNum)) parts[0] = String(mmNum).padStart(mmRaw.length === 2 ? 2 : 1, "0");
+      if (Number.isFinite(mmNum))
+        parts[0] = String(mmNum).padStart(mmRaw.length === 2 ? 2 : 1, "0");
     }
 
     if (ssRaw.length === 2) {
@@ -224,7 +213,7 @@ function normalizeDurationText(raw) {
 }
 
 function msToParts(ms) {
-  const clamped = clampDurationMs(ms ?? DEFAULT_DURATION_MS) ?? DEFAULT_DURATION_MS;
+  const clamped = clampRemainingMs(ms ?? DEFAULT_DURATION_MS) ?? DEFAULT_DURATION_MS;
   const totalSec = Math.floor(clamped / 1000);
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
@@ -244,6 +233,23 @@ function liveRemainingMs() {
     return Math.max(0, syncedBaseRemainingMs - dt);
   }
   return Math.max(0, syncedBaseRemainingMs);
+}
+
+/**
+ * IMPORTANT: start must use the SAME value the UI shows.
+ * This returns a second-aligned snapshot of the live remaining time,
+ * with a safe fallback to the room default.
+ */
+function getStartSnapshotMs() {
+  const roomId = state.roomId || currentRoom;
+  const fallbackDefault =
+    clampDurationMs(state.durationMs ?? getSessionDefault(roomId)) ?? getSessionDefault(roomId);
+
+  const live = liveRemainingMs();
+  const snap = Math.floor(live / 1000) * 1000;
+  const clamped = clampRemainingMs(snap);
+
+  return clamped == null ? fallbackDefault : clamped;
 }
 
 function computePhase(remMs) {
@@ -266,10 +272,6 @@ function applyPhase(phase) {
   else if (phase === "red") preview.classList.add("phase-red");
 }
 
-/**
- * Hotkey guard:
- * Don't trigger global hotkeys while user is typing
- */
 function isTypingContext(e) {
   if (e?.metaKey || e?.ctrlKey || e?.altKey) return true;
 
@@ -303,23 +305,22 @@ function setDurationControlsEnabled(enabled) {
   if (applyDurationBtn) applyDurationBtn.disabled = !enabled;
 }
 
+// Duration input reflects DEFAULT only (durationMs), not remaining.
 function echoDurationControlsIfNeeded() {
-  const fallback = getSessionDefault(state.roomId || currentRoom);
-  const ms = state.remainingMs ?? fallback;
+  const fallbackDefault = getSessionDefault(state.roomId || currentRoom);
+  const defaultMs = clampDurationMs(state.durationMs ?? fallbackDefault) ?? fallbackDefault;
 
-  // Don’t fight the user while they’re typing in the duration box
   const editing = document.activeElement === timeInput;
 
   if (timeInput && !editing) {
-    const desired = fmt(ms);
+    const desired = fmt(defaultMs);
     if (desired !== lastInputEcho) {
       timeInput.value = desired;
       lastInputEcho = desired;
     }
   }
 
-  // keep hidden placeholders synced (harmless)
-  const { mins, secs2 } = msToParts(ms);
+  const { mins, secs2 } = msToParts(defaultMs);
   if (minutesInput && !minutesInput.disabled) minutesInput.value = String(mins);
   if (secondsSelect && !secondsSelect.disabled) secondsSelect.value = secs2;
 }
@@ -332,7 +333,7 @@ function applyDurationMs(ms) {
   setSessionDefault(roomId, next);
   pendingDurationMs = next;
 
-  // Update local view immediately (snappy)
+  // When default changes, align remaining to it.
   syncedBaseRemainingMs = next;
   syncedReceivedAt = performance.now();
   state.durationMs = next;
@@ -357,14 +358,11 @@ function applyDurationFromTextUI() {
 
   if (ms == null) {
     setDurationError(true, "Enter a valid duration (MM:SS, 0:05 to 59:59).");
-    // snap back to current server/session value so user sees what’s “real”
     echoDurationControlsIfNeeded();
     return;
   }
 
-  // normalize display text to canonical MM:SS
   if (timeInput) timeInput.value = fmt(ms);
-
   applyDurationMs(ms);
 }
 
@@ -388,7 +386,7 @@ function setButtonsByStatus(status) {
 
   if (timeHint) {
     timeHint.style.visibility = "visible";
-    timeHint.textContent = editable ? "Duration. Apply before Start." : "Duration locked (Reset to change).";
+    timeHint.textContent = editable ? "Default duration. Apply before Start." : "Default locked (Reset to change).";
   }
 
   if (!editable) setDurationError(false);
@@ -417,20 +415,24 @@ function updateUI() {
   echoDurationControlsIfNeeded();
 }
 
-// ---------- SESSION DEFAULT HELPERS (for +/- buttons) ----------
-function applyIdleDeltaAsSessionDefault(deltaMs) {
-  const roomId = state.roomId || currentRoom;
+// ---------- +/- Buttons: adjust REMAINING ONLY (never default) ----------
+function applyDeltaToRemaining(deltaMs) {
+  const delta = Number(deltaMs);
+  if (!Number.isFinite(delta) || delta === 0) return;
 
-  if (state.status !== "idle") {
-    send("adjustTime", { deltaMs });
-    return;
+  send("adjustTime", { deltaMs: delta });
+
+  if (state.status !== "running") {
+    const base = clampRemainingMs(state.remainingMs ?? syncedBaseRemainingMs ?? 0) ?? 0;
+    const next = clampRemainingMs(base + delta);
+    if (next == null) return;
+
+    syncedBaseRemainingMs = next;
+    syncedReceivedAt = performance.now();
+    state.remainingMs = next;
+    lastPhase = null;
+    updateUI();
   }
-
-  const base = Number.isFinite(state.remainingMs) ? state.remainingMs : getSessionDefault(roomId);
-  const next = clampDurationMs(base + deltaMs);
-  if (next == null) return;
-
-  applyDurationMs(next);
 }
 
 // ---------- WebSocket ----------
@@ -481,9 +483,7 @@ function connect(room) {
     return;
   }
 
-  try {
-    ws?.close();
-  } catch {}
+  try { ws?.close(); } catch {}
 
   setStatusPill("connecting");
 
@@ -510,11 +510,7 @@ function connect(room) {
 
   ws.onmessage = (ev) => {
     let parsed;
-    try {
-      parsed = JSON.parse(ev.data);
-    } catch {
-      return;
-    }
+    try { parsed = JSON.parse(ev.data); } catch { return; }
     const { type, payload } = parsed || {};
     if (type !== "snapshot" || !payload) return;
 
@@ -529,8 +525,8 @@ function connect(room) {
     state.yellowAtMs = typeof payload.yellowAtMs === "number" ? payload.yellowAtMs : state.yellowAtMs;
     state.redAtMs = typeof payload.redAtMs === "number" ? payload.redAtMs : state.redAtMs;
 
-    // If we're idle and not applying a new duration, treat server duration as session default.
-    if (state.status === "idle" && pendingDurationMs == null && typeof payload.durationMs === "number") {
+    // Mirror server default into sessionDefaults.
+    if (pendingDurationMs == null && typeof payload.durationMs === "number") {
       const normalized = clampDurationMs(payload.durationMs);
       if (normalized != null) setSessionDefault(state.roomId, normalized);
     }
@@ -552,7 +548,6 @@ function connect(room) {
       state.remainingMs = rem ?? 0;
     }
 
-    // ---- DEFAULT PUSH (SESSION default) ----
     if (!initializedRooms.has(state.roomId) && state.status === "idle") {
       initializedRooms.add(state.roomId);
 
@@ -573,7 +568,6 @@ function connect(room) {
       }
     }
 
-    // If the server reflected our pending duration while idle, clear it.
     if (pendingDurationMs != null && state.status === "idle" && typeof payload.durationMs === "number") {
       const closeEnough = Math.abs(payload.durationMs - pendingDurationMs) < 25;
       if (closeEnough) pendingDurationMs = null;
@@ -607,42 +601,55 @@ function send(type, payload = {}) {
 function setDuration(ms) {
   send("setDuration", { durationMs: ms });
 }
+
 function start() {
-  const sessionDefault = getSessionDefault(state.roomId || currentRoom);
-  send("start", { durationMs: state.remainingMs ?? sessionDefault });
+  // Use the SAME value the preview is showing (second-aligned snapshot).
+  const startMs = getStartSnapshotMs();
+
+  // Keep local state aligned to avoid preview/start drift.
+  syncedBaseRemainingMs = startMs;
+  syncedReceivedAt = performance.now();
+  state.remainingMs = startMs;
+  lastPhase = null;
+  updateUI();
+
+  // IMPORTANT: send startMs so server doesn't treat it as default.
+  send("start", { startMs });
 }
+
 function pause() {
   send("pause");
 }
+
 function resume() {
   send("resume");
 }
+
 function resetToDefault() {
   pendingDurationMs = null;
 
+  // Default comes from server; use local state.durationMs (with fallback) for instant UI
   const roomId = state.roomId || currentRoom;
-  const sessionDefault = getSessionDefault(roomId);
+  const defaultMs = clampDurationMs(state.durationMs ?? getSessionDefault(roomId)) ?? getSessionDefault(roomId);
 
-  syncedBaseRemainingMs = sessionDefault;
+  syncedBaseRemainingMs = defaultMs;
   syncedReceivedAt = performance.now();
-  state.remainingMs = sessionDefault;
-  state.durationMs = sessionDefault;
+  state.remainingMs = defaultMs;
   lastPhase = null;
 
   setDurationError(false);
   updateUI();
 
-  setDuration(sessionDefault);
+  // IMPORTANT: no setDuration here. Reset must NOT rewrite default.
   send("reset");
 }
 
 // ---------- Bindings ----------
-document.getElementById("minus30")?.addEventListener("click", () => applyIdleDeltaAsSessionDefault(-30_000));
-document.getElementById("plus30")?.addEventListener("click", () => applyIdleDeltaAsSessionDefault(30_000));
-document.getElementById("minus10")?.addEventListener("click", () => applyIdleDeltaAsSessionDefault(-10_000));
-document.getElementById("plus10")?.addEventListener("click", () => applyIdleDeltaAsSessionDefault(10_000));
+document.getElementById("minus30")?.addEventListener("click", () => applyDeltaToRemaining(-30_000));
+document.getElementById("plus30")?.addEventListener("click", () => applyDeltaToRemaining(30_000));
+document.getElementById("minus10")?.addEventListener("click", () => applyDeltaToRemaining(-10_000));
+document.getElementById("plus10")?.addEventListener("click", () => applyDeltaToRemaining(10_000));
 
-// Duration input behaviors (dummy-proof)
 if (timeInput) {
   timeInput.addEventListener("input", () => {
     if (state.status !== "idle") return;
@@ -662,13 +669,11 @@ if (timeInput) {
   timeInput.addEventListener("blur", () => {
     if (state.status !== "idle") return;
 
-    // If empty, snap back
     if (!timeInput.value.trim()) {
       echoDurationControlsIfNeeded();
       return;
     }
 
-    // On blur, either apply (if valid) or snap back + show error
     const ms = clampDurationMs(parseDurationToMs(timeInput.value));
     if (ms == null) {
       setDurationError(true, "Enter a valid duration (MM:SS, 0:05 to 59:59).");
@@ -684,23 +689,6 @@ applyDurationBtn?.addEventListener("click", () => applyDurationFromTextUI());
 
 startBtn?.addEventListener("click", () => {
   const rem = liveRemainingMs();
-  const roomId = state.roomId || currentRoom;
-  const sessionDefault = getSessionDefault(roomId);
-
-  // If effectively at 0, Start = new session-default round
-  if (rem <= 1000) {
-    syncedBaseRemainingMs = sessionDefault;
-    syncedReceivedAt = performance.now();
-    state.remainingMs = sessionDefault;
-    state.durationMs = sessionDefault;
-
-    pendingDurationMs = null;
-    setDurationError(false);
-
-    setDuration(sessionDefault);
-    send("start", { durationMs: sessionDefault });
-    return;
-  }
 
   if (state.status === "paused") {
     resume();
@@ -708,6 +696,22 @@ startBtn?.addEventListener("click", () => {
   }
 
   if (state.status === "idle" || state.status === "finished") {
+    // If it’s basically 0, reset remaining to default before starting
+    if (rem <= 1000) {
+      const roomId = state.roomId || currentRoom;
+      const defaultMs = clampDurationMs(state.durationMs ?? getSessionDefault(roomId)) ?? getSessionDefault(roomId);
+
+      syncedBaseRemainingMs = defaultMs;
+      syncedReceivedAt = performance.now();
+      state.remainingMs = defaultMs;
+      lastPhase = null;
+
+      updateUI();
+      send("start", { startMs: defaultMs });
+      return;
+    }
+
+    // Start from the same snapshot the UI shows.
     start();
   }
 });
@@ -760,9 +764,7 @@ function openPanel() {
   roomPanel.classList.remove("is-closed");
   roomPanel.setAttribute("aria-hidden", "false");
   panelToggle.setAttribute("aria-expanded", "true");
-  try {
-    localStorage.setItem(PANEL_LS_KEY, "1");
-  } catch {}
+  try { localStorage.setItem(PANEL_LS_KEY, "1"); } catch {}
 }
 function closePanel() {
   if (!roomPanel || !panelToggle) return;
@@ -770,9 +772,7 @@ function closePanel() {
   roomPanel.classList.add("is-closed");
   roomPanel.setAttribute("aria-hidden", "true");
   panelToggle.setAttribute("aria-expanded", "false");
-  try {
-    localStorage.setItem(PANEL_LS_KEY, "0");
-  } catch {}
+  try { localStorage.setItem(PANEL_LS_KEY, "0"); } catch {}
 }
 function togglePanel() {
   isPanelOpen() ? closePanel() : openPanel();
@@ -817,16 +817,11 @@ function tick() {
 
   if (roomPanel && panelToggle) {
     const saved = (() => {
-      try {
-        return localStorage.getItem(PANEL_LS_KEY);
-      } catch {
-        return null;
-      }
+      try { return localStorage.getItem(PANEL_LS_KEY); } catch { return null; }
     })();
     saved === "1" ? openPanel() : closePanel();
   }
 
-  // Ensure duration input starts sane even before first snapshot
   if (timeInput) timeInput.value = fmt(getSessionDefault(room));
   lastInputEcho = timeInput?.value || "";
 

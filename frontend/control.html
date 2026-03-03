@@ -48,7 +48,8 @@
       <!-- ===== Dummy-proof Duration (manual MM:SS input) ===== -->
       <div class="row duration-row" style="margin-top:10px; align-items:flex-end;">
         <label class="field" style="min-width: 200px;">
-          <span class="label">Duration (MM:SS)</span>
+          <!-- UPDATED: clearer label to prevent confusion with +/- -->
+          <span class="label">Default duration (MM:SS)</span>
           <input
             id="timeInput"
             class="input"
@@ -57,7 +58,7 @@
             autocomplete="off"
             spellcheck="false"
             placeholder="03:00"
-            aria-label="Duration in minutes and seconds"
+            aria-label="Default duration in minutes and seconds"
             style="height:42px;"
           />
         </label>
@@ -67,7 +68,7 @@
         </button>
 
         <p id="timeHint" class="hint" style="margin: 0 0 6px;">
-          Duration. Apply before Start.
+          Default duration. Apply before Start.
         </p>
 
         <!-- Back-compat: keep old controls in DOM (hidden) so current control.js doesn't break yet -->
@@ -112,6 +113,11 @@
 
       <p id="durationError" class="hint" style="margin-top:8px; display:none;">
         Invalid duration.
+      </p>
+
+      <!-- UPDATED: explicit rule so users don't assume +/- changes default -->
+      <p class="hint" style="margin-top:8px;">
+        Tip: <strong>−30s/+30s adjusts the current timer only</strong>. Use <strong>Apply</strong> to change the default.
       </p>
 
       <p class="hint">Anyone with the link can open the display.</p>
