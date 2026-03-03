@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Speaker Timer — Display</title>
 
-  <!-- Relative paths so assets load from nested routes/subpaths -->
-  <link rel="stylesheet" href="./style.css" />
+  <!-- Use absolute paths so display works with trailing slashes, reverse proxies, and subpaths -->
+  <link rel="stylesheet" href="/style.css" />
 </head>
 <body class="display-body">
   <main id="stage" class="stage" role="main">
@@ -19,8 +19,8 @@
     <p id="expiredMsg" class="expired-msg" aria-live="polite" hidden></p>
   </main>
 
-  <!-- Relative module path -->
-  <script type="module" src="./display.js"></script>
+  <!-- Absolute module path -->
+  <script type="module" src="/display.js"></script>
 
   <noscript>
     <div style="padding:1rem; text-align:center;">

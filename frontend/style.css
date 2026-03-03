@@ -573,3 +573,26 @@ a.button{ display:inline-flex; align-items:center; }
 @media (prefers-reduced-motion: reduce) {
   .expired-msg { transition: none; }
 }
+
+/* ============================================================
+   UPDATED (for new default-vs-current mental model)
+   - Make the Default Duration label feel intentional
+   - Small emphasis on the "Tip" line you added in control.html
+   ============================================================ */
+
+/* Slightly tighter alignment for the duration row on smaller widths */
+.duration-row{
+  row-gap: .4rem;
+}
+
+/* Stronger label for default duration so users don't assume +/- changes it */
+.duration-row .label{
+  color:#e6e6e6;
+  font-weight: 700;
+}
+
+/* The "Tip: −30s/+30s adjusts current only" line should read like a subtle callout */
+.room-card .hint strong{
+  color:#e8eaee;
+  font-weight: 800;
+}
