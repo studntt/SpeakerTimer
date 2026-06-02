@@ -77,9 +77,6 @@ let wsToken = 0;
 // Reconnect guard
 let reconnectTimer = null;
 
-// Track rooms we've already "default-pushed"
-const initializedRooms = new Set();
-
 let state = {
   roomId: "DEMO",
   status: "idle",
@@ -94,7 +91,6 @@ let state = {
 let syncedBaseRemainingMs = state.remainingMs;
 let syncedReceivedAt = performance.now();
 let lastInputEcho = "";
-let pushedOnce = false;
 let lastPhase = null;
 
 // Prevent "server snapshot echo" from immediately undoing a user change.
@@ -326,24 +322,18 @@ function echoDurationControlsIfNeeded() {
 }
 
 function applyDurationMs(ms) {
-  const roomId = state.roomId || currentRoom;
   const next = clampDurationMs(ms);
   if (next == null) return false;
 
-  setSessionDefault(roomId, next);
   pendingDurationMs = next;
-
-  // When default changes, align remaining to it.
-  syncedBaseRemainingMs = next;
-  syncedReceivedAt = performance.now();
-  state.durationMs = next;
-  state.remainingMs = next;
-  lastPhase = null;
 
   setDurationError(false);
 
-  updateUI();
-  setDuration(next);
+  if (!setDuration(next)) {
+    pendingDurationMs = null;
+    return false;
+  }
+
   return true;
 }
 
@@ -421,18 +411,6 @@ function applyDeltaToRemaining(deltaMs) {
   if (!Number.isFinite(delta) || delta === 0) return;
 
   send("adjustTime", { deltaMs: delta });
-
-  if (state.status !== "running") {
-    const base = clampRemainingMs(state.remainingMs ?? syncedBaseRemainingMs ?? 0) ?? 0;
-    const next = clampRemainingMs(base + delta);
-    if (next == null) return;
-
-    syncedBaseRemainingMs = next;
-    syncedReceivedAt = performance.now();
-    state.remainingMs = next;
-    lastPhase = null;
-    updateUI();
-  }
 }
 
 // ---------- WebSocket ----------
@@ -443,28 +421,6 @@ function wsUrlFor(room) {
   return url.toString();
 }
 
-function resetLocalViewForRoom(room) {
-  if (!sessionDefaults.has(room)) setSessionDefault(room, DEFAULT_DURATION_MS);
-  const sessionDefault = getSessionDefault(room);
-
-  state.roomId = room;
-  state.status = "idle";
-  state.durationMs = sessionDefault;
-  state.deadlineMs = null;
-  state.remainingMs = sessionDefault;
-  state.serverNow = Date.now();
-  state.yellowAtMs = undefined;
-  state.redAtMs = undefined;
-
-  syncedBaseRemainingMs = sessionDefault;
-  syncedReceivedAt = performance.now();
-  lastPhase = null;
-  pendingDurationMs = null;
-
-  setDurationError(false);
-  updateUI();
-}
-
 function connect(room) {
   room = (room || "DEMO").toUpperCase().slice(0, 8) || "DEMO";
   currentRoom = room;
@@ -472,7 +428,9 @@ function connect(room) {
   clearReconnect();
 
   updateDisplayLink(room);
-  resetLocalViewForRoom(room);
+  if (!sessionDefaults.has(room)) setSessionDefault(room, DEFAULT_DURATION_MS);
+  pendingDurationMs = null;
+  setDurationError(false);
 
   if (ws && ws.readyState === WebSocket.OPEN) {
     setStatusPill("connecting");
@@ -498,12 +456,7 @@ function connect(room) {
       ws.send(JSON.stringify({ type: "requestSnapshot" }));
     } catch {}
 
-    if (!pushedOnce) {
-      setTimeout(() => {
-        if (myToken !== wsToken) return;
-        pushedOnce = true;
-      }, 50);
-    }
+    // Joining/reconnecting is read-only. The server's snapshot will update the UI.
   };
 
   ws.onerror = (err) => console.warn("[control] WebSocket error:", err);
@@ -548,29 +501,10 @@ function connect(room) {
       state.remainingMs = rem ?? 0;
     }
 
-    if (!initializedRooms.has(state.roomId) && state.status === "idle") {
-      initializedRooms.add(state.roomId);
-
-      const serverDur = typeof payload.durationMs === "number" ? payload.durationMs : null;
-      const sessionDefault = getSessionDefault(state.roomId);
-
-      const shouldDefaultPush =
-        pendingDurationMs == null &&
-        (serverDur == null || serverDur === DEFAULT_DURATION_MS) &&
-        sessionDefault != null;
-
-      if (shouldDefaultPush) {
-        setTimeout(() => {
-          if (ws?.readyState === WebSocket.OPEN && state.roomId === currentRoom && state.status === "idle") {
-            setDuration(sessionDefault);
-          }
-        }, 75);
-      }
-    }
-
-    if (pendingDurationMs != null && state.status === "idle" && typeof payload.durationMs === "number") {
-      const closeEnough = Math.abs(payload.durationMs - pendingDurationMs) < 25;
-      if (closeEnough) pendingDurationMs = null;
+    if (pendingDurationMs != null && typeof payload.durationMs === "number") {
+      const normalized = clampDurationMs(payload.durationMs);
+      if (normalized != null) setSessionDefault(state.roomId, normalized);
+      pendingDurationMs = null;
     }
 
     lastPhase = null;
@@ -594,24 +528,19 @@ function connect(room) {
 }
 
 function send(type, payload = {}) {
-  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type, payload }));
+  if (ws?.readyState !== WebSocket.OPEN) return false;
+  ws.send(JSON.stringify({ type, payload }));
+  return true;
 }
 
 // ---------- Commands ----------
 function setDuration(ms) {
-  send("setDuration", { durationMs: ms });
+  return send("setDuration", { durationMs: ms });
 }
 
 function start() {
   // Use the SAME value the preview is showing (second-aligned snapshot).
   const startMs = getStartSnapshotMs();
-
-  // Keep local state aligned to avoid preview/start drift.
-  syncedBaseRemainingMs = startMs;
-  syncedReceivedAt = performance.now();
-  state.remainingMs = startMs;
-  lastPhase = null;
-  updateUI();
 
   // IMPORTANT: send startMs so server doesn't treat it as default.
   send("start", { startMs });
@@ -628,17 +557,7 @@ function resume() {
 function resetToDefault() {
   pendingDurationMs = null;
 
-  // Default comes from server; use local state.durationMs (with fallback) for instant UI
-  const roomId = state.roomId || currentRoom;
-  const defaultMs = clampDurationMs(state.durationMs ?? getSessionDefault(roomId)) ?? getSessionDefault(roomId);
-
-  syncedBaseRemainingMs = defaultMs;
-  syncedReceivedAt = performance.now();
-  state.remainingMs = defaultMs;
-  lastPhase = null;
-
   setDurationError(false);
-  updateUI();
 
   // IMPORTANT: no setDuration here. Reset must NOT rewrite default.
   send("reset");
@@ -700,13 +619,6 @@ startBtn?.addEventListener("click", () => {
     if (rem <= 1000) {
       const roomId = state.roomId || currentRoom;
       const defaultMs = clampDurationMs(state.durationMs ?? getSessionDefault(roomId)) ?? getSessionDefault(roomId);
-
-      syncedBaseRemainingMs = defaultMs;
-      syncedReceivedAt = performance.now();
-      state.remainingMs = defaultMs;
-      lastPhase = null;
-
-      updateUI();
       send("start", { startMs: defaultMs });
       return;
     }

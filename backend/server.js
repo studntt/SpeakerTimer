@@ -201,7 +201,7 @@ setInterval(() => {
     if (!room || room.clients.size === 0) continue;
 
     const s = room.state;
-    const active = s.status === "running" || s.status === "paused" || s.status === "finished";
+    const active = s.status === "running";
     if (!active) continue;
 
     finalizeIfElapsed(roomId, t);
@@ -375,25 +375,16 @@ wss.on("connection", (ws, req) => {
       }
 
       case "setDuration": {
-        const newDur = normalizeDurationMs(payload?.durationMs ?? s.durationMs, s.durationMs);
-        const oldDur = normalizeDurationMs(s.durationMs, DEFAULT_DURATION_MS);
-
-        if (s.status === "running") {
-          const currentRem = remainingFromAuthoritative(s, n);
-          const elapsed = clampNonNeg(oldDur - currentRem);
-
-          // DEFAULT changes only here.
-          s.durationMs = newDur;
-
-          const newRem = normalizeRemainingMs(newDur - elapsed, 0);
-          s.remainingMs = newRem;
-          s.deadlineMs = n + newRem;
-        } else {
-          // DEFAULT changes only here.
-          s.durationMs = newDur;
-          s.remainingMs = newDur;
-          s.deadlineMs = null;
+        if (s.status !== "idle") {
+          syncLegacyFields(s, n);
+          break;
         }
+
+        const newDur = normalizeDurationMs(payload?.durationMs ?? s.durationMs, s.durationMs);
+        // DEFAULT changes only here, and only while idle.
+        s.durationMs = newDur;
+        s.remainingMs = newDur;
+        s.deadlineMs = null;
 
         s.updatedAt = n;
         syncLegacyFields(s, n);
